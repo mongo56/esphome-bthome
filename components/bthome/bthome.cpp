@@ -945,7 +945,11 @@ bool BTHome::encrypt_payload_(const uint8_t *plaintext, size_t plaintext_len, ui
     ESP_LOGE(TAG, "Failed to get NimBLE MAC address: %d", rc);
     return false;
   }
-  memcpy(nonce, mac, 6);
+  // NimBLE stores addresses little-endian (LSB first); the BTHome nonce needs the
+  // MAC in display order (MSB first), as receivers such as Home Assistant see it.
+  for (int i = 0; i < 6; i++) {
+    nonce[i] = mac[5 - i];
+  }
   #else
   // Bluedroid: Get MAC address
   const uint8_t *mac = esp_bt_dev_get_address();
