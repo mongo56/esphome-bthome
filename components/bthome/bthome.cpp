@@ -950,6 +950,12 @@ bool BTHome::encrypt_payload_(const uint8_t *plaintext, size_t plaintext_len, ui
   for (int i = 0; i < 6; i++) {
     nonce[i] = mac[5 - i];
   }
+  static bool logged_mac = false;
+  if (!logged_mac) {
+    ESP_LOGI(TAG, "Encryption nonce MAC: %02X:%02X:%02X:%02X:%02X:%02X (must match the MAC Home Assistant shows)",
+             nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5]);
+    logged_mac = true;
+  }
   #else
   // Bluedroid: Get MAC address
   const uint8_t *mac = esp_bt_dev_get_address();
