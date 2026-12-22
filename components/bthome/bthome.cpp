@@ -86,6 +86,11 @@ void BTHome::dump_config() {
 #endif
                 this->encryption_enabled_ ? "enabled" : "disabled",
                 this->retransmit_count_, this->retransmit_interval_);
+#ifdef USE_ESP32
+  if (this->encryption_enabled_) {
+    ESP_LOGCONFIG(TAG, "  Encryption counter: %u (kept across deep sleep and power loss)", (unsigned) this->counter_);
+  }
+#endif
   if (!this->device_name_.empty()) {
     ESP_LOGCONFIG(TAG, "  Device Name: %s", this->device_name_.c_str());
   }
@@ -312,6 +317,10 @@ void BTHome::send_new_data_(uint32_t now) {
   this->build_advertisement_data_();
   this->immediate_advertising_pending_ = false;
   this->start_advertising_();
+
+  if (immediate) {
+    ESP_LOGI(TAG, "Immediate packet sent, encryption counter now %u", (unsigned) this->counter_);
+  }
 
   // An immediate packet carries the other measurements too when they fit. Only send another
   // packet if something was left out.
@@ -595,8 +604,7 @@ void BTHome::build_scan_response_data_() {
   this->scan_rsp_data_[pos++] = 2;     // Length
   this->scan_rsp_data_[pos++] = 0x0A;  // Type: TX Power Level
 #ifdef USE_ESP32
-  // Convert ESP32 power level enum to dBm: level * 3 - 12
-  int8_t tx_power_dbm = static_cast<int8_t>(this->tx_power_esp32_) * 3 - 12;
+  int8_t tx_power_dbm = this->tx_power_dbm_;
 #elif defined(USE_NRF52)
   int8_t tx_power_dbm = this->tx_power_nrf52_;
 #else
