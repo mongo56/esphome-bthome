@@ -93,6 +93,7 @@ class BTHome : public Component {
   void set_max_interval(uint16_t val) { this->max_interval_ = val; }
   void set_retransmit_count(uint8_t count) { this->retransmit_count_ = count; }
   void set_retransmit_interval(uint16_t interval_ms) { this->retransmit_interval_ = interval_ms; }
+  void set_immediate_burst(uint16_t duration_ms) { this->immediate_burst_ = duration_ms; }
 
 #ifdef USE_ESP32
   // val is an index: 0 = -12 dBm ... 7 = +9 dBm, in 3 dB steps. The numeric values of
@@ -160,6 +161,9 @@ class BTHome : public Component {
 
   // Retransmission settings (for reliability, devices often send same packet multiple times)
   uint8_t retransmit_count_{0};       // Number of retransmissions (0 = disabled)
+  uint16_t immediate_burst_{0};       // Fast advertising after an immediate request, in ms (0 = off)
+  bool burst_active_{false};
+  uint32_t burst_start_{0};
   uint16_t retransmit_interval_{500}; // Interval between retransmissions in ms
   uint8_t retransmit_remaining_{0};   // Remaining retransmissions for current packet
   uint32_t last_retransmit_time_{0};  // Last retransmission time in ms

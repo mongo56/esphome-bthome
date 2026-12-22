@@ -71,6 +71,7 @@ void BTHome::dump_config() {
                 "  TX Power: %ddBm\n"
                 "  Encryption: %s\n"
                 "  Retransmit: %dx @ %ums\n"
+                "  Immediate burst: %ums\n"
 #if defined(USE_ESP32) && defined(USE_BTHOME_NIMBLE)
                 "  BLE Stack: NimBLE",
 #elif defined(USE_ESP32)
@@ -85,7 +86,7 @@ void BTHome::dump_config() {
                 this->tx_power_nrf52_,
 #endif
                 this->encryption_enabled_ ? "enabled" : "disabled",
-                this->retransmit_count_, this->retransmit_interval_);
+                this->retransmit_count_, this->retransmit_interval_, this->immediate_burst_);
 #ifdef USE_ESP32
   if (this->encryption_enabled_) {
     ESP_LOGCONFIG(TAG, "  Encryption counter: %u (kept across deep sleep and power loss)", (unsigned) this->counter_);
@@ -284,6 +285,16 @@ void BTHome::loop() {
     return;
   }
 
+  // Fast advertising already repeats the packet, and older data waits until it is over
+  if (this->burst_active_) {
+    if (now - this->burst_start_ >= this->immediate_burst_) {
+      this->burst_active_ = false;
+      this->stop_advertising_();
+      this->start_advertising_();
+    }
+    return;
+  }
+
   // Handle retransmissions
   if (this->retransmit_remaining_ > 0 && this->advertising_) {
     if (now - this->last_retransmit_time_ >= this->retransmit_interval_) {
@@ -312,6 +323,8 @@ void BTHome::loop() {
 
 void BTHome::send_new_data_(uint32_t now) {
   bool immediate = this->immediate_advertising_pending_;
+  this->burst_active_ = immediate && this->immediate_burst_ > 0;
+  this->burst_start_ = now;
 
   this->stop_advertising_();
   this->build_advertisement_data_();
@@ -328,7 +341,7 @@ void BTHome::send_new_data_(uint32_t now) {
     this->data_changed_ = false;
   }
 
-  this->retransmit_remaining_ = this->retransmit_count_;
+  this->retransmit_remaining_ = this->burst_active_ ? 0 : this->retransmit_count_;
   this->last_retransmit_time_ = now;
 
 #ifdef USE_ESP32
@@ -674,6 +687,10 @@ void BTHome::start_advertising_() {
   adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;  // General discoverable
   adv_params.itvl_min = static_cast<uint16_t>(this->min_interval_ / 0.625f);
   adv_params.itvl_max = static_cast<uint16_t>(this->max_interval_ / 0.625f);
+  if (this->burst_active_) {
+    adv_params.itvl_min = 32;  // 20 ms
+    adv_params.itvl_max = 48;  // 30 ms
+  }
 
   ESP_LOGD(TAG, "Starting NimBLE advertising (%zu bytes, scan_rsp %zu bytes)",
            this->adv_data_len_, this->scan_rsp_data_len_);

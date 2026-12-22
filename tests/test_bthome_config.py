@@ -127,3 +127,10 @@ def test_unknown_binary_sensor_type_rejected():
 def test_sensor_type_case_insensitive():
     cfg = bthome.CONFIG_SCHEMA({"sensors": [{"type": "Temperature", "id": "s1"}]})
     assert cfg["sensors"][0]["type"] == "temperature"
+
+
+def test_immediate_burst_needs_nimble():
+    base = {"min_interval": "1s", "max_interval": "1s", "immediate_burst": "3s"}
+    assert bthome.CONFIG_SCHEMA({**base, "ble_stack": "nimble"})["immediate_burst"].total_milliseconds == 3000
+    with pytest.raises(cv.Invalid, match="nimble"):
+        bthome.CONFIG_SCHEMA(base)

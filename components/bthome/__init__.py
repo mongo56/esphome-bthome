@@ -47,6 +47,7 @@ CONF_ADVERTISE_IMMEDIATELY = "advertise_immediately"
 CONF_TRIGGER_BASED = "trigger_based"
 CONF_RETRANSMIT_COUNT = "retransmit_count"
 CONF_RETRANSMIT_INTERVAL = "retransmit_interval"
+CONF_IMMEDIATE_BURST = "immediate_burst"
 
 # =============================================================================
 # BTHome v2 Sensor Object IDs
@@ -189,6 +190,10 @@ def validate_tx_power(value):
 def validate_config(config):
     if config[CONF_MIN_INTERVAL] > config.get(CONF_MAX_INTERVAL):
         raise cv.Invalid("min_interval must be <= max_interval")
+    if config[CONF_IMMEDIATE_BURST].total_milliseconds > 0 and not (
+        CORE.is_esp32 and config[CONF_BLE_STACK] == BLE_STACK_NIMBLE
+    ):
+        raise cv.Invalid("immediate_burst needs an ESP32 with ble_stack: nimble")
     return config
 
 
@@ -233,6 +238,13 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RETRANSMIT_INTERVAL, default="500ms"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(min=TimePeriod(milliseconds=100), max=TimePeriod(milliseconds=2000)),
+            ),
+            # After an advertise_immediately change, advertise every 20-30 ms for this long.
+            # Receivers often listen for only 30 ms out of every 320 ms, so a few spaced
+            # repeats can all miss. 0s turns it off.
+            cv.Optional(CONF_IMMEDIATE_BURST, default="0s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(max=TimePeriod(milliseconds=10000)),
             ),
             cv.Optional(CONF_SENSORS): cv.ensure_list(
                 cv.Schema(
@@ -292,6 +304,7 @@ async def to_code(config):
     cg.add(var.set_tx_power(config[CONF_TX_POWER]))
     cg.add(var.set_retransmit_count(config[CONF_RETRANSMIT_COUNT]))
     cg.add(var.set_retransmit_interval(config[CONF_RETRANSMIT_INTERVAL]))
+    cg.add(var.set_immediate_burst(config[CONF_IMMEDIATE_BURST]))
 
     # Always use ESPHome device name
     if CORE.name:
