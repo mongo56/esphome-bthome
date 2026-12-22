@@ -3,6 +3,7 @@
 #include "esphome/core/defines.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #ifdef USE_SENSOR
 #include "esphome/components/sensor/sensor.h"
 #endif
@@ -94,7 +95,15 @@ class BTHome : public Component {
   void set_retransmit_interval(uint16_t interval_ms) { this->retransmit_interval_ = interval_ms; }
 
 #ifdef USE_ESP32
-  void set_tx_power(int val) { this->tx_power_esp32_ = static_cast<esp_power_level_t>(val); }
+  // val is an index: 0 = -12 dBm ... 7 = +9 dBm, in 3 dB steps. The numeric values of
+  // esp_power_level_t differ between chips (level 5 is +3 dBm on ESP32 but -9 dBm on ESP32-C6),
+  // so map through the enum names instead of casting.
+  void set_tx_power(int val) {
+    static const esp_power_level_t LEVELS[] = {ESP_PWR_LVL_N12, ESP_PWR_LVL_N9, ESP_PWR_LVL_N6, ESP_PWR_LVL_N3,
+                                               ESP_PWR_LVL_N0,  ESP_PWR_LVL_P3, ESP_PWR_LVL_P6, ESP_PWR_LVL_P9};
+    this->tx_power_esp32_ = LEVELS[val];
+    this->tx_power_dbm_ = val * 3 - 12;
+  }
 #endif
 #ifdef USE_NRF52
   void set_tx_power(int8_t val) { this->tx_power_nrf52_ = val; }
@@ -120,6 +129,11 @@ class BTHome : public Component {
  protected:
   void build_advertisement_data_();
   void build_scan_response_data_();
+  void send_new_data_(uint32_t now);
+#ifdef USE_ESP32
+  void restore_counters_();
+  void reserve_counters_();
+#endif
   void start_advertising_();
   void stop_advertising_();
 #ifdef USE_SENSOR
@@ -160,6 +174,11 @@ class BTHome : public Component {
   bool encryption_enabled_{false};
   std::array<uint8_t, 16> encryption_key_{};
   uint32_t counter_{0};
+#ifdef USE_ESP32
+  // Counter values below this are reserved in flash and never used again after a power loss.
+  uint32_t counter_reserved_{0};
+  ESPPreferenceObject counter_pref_;
+#endif
 
   // Packet ID for deduplication (increments only when data changes, not on retransmits)
   uint8_t packet_id_{0};
@@ -168,6 +187,7 @@ class BTHome : public Component {
   uint8_t adv_data_[MAX_BLE_ADVERTISEMENT_SIZE];
   size_t adv_data_len_{0};
   bool data_changed_{true};
+  bool all_measurements_sent_{false};  // Last built packet held every valid measurement
 
   // Measurement rotation (for splitting across multiple packets).
   // A single cursor spans sensors and binary sensors combined, so rotation is
@@ -186,11 +206,14 @@ class BTHome : public Component {
   // Platform-specific members
 #ifdef USE_ESP32
   esp_power_level_t tx_power_esp32_{};
+  int8_t tx_power_dbm_{0};
 
   #ifdef USE_BTHOME_NIMBLE
     // NimBLE-specific members
     uint8_t nimble_own_addr_type_{0};
     bool nimble_initialized_{false};
+    volatile bool nimble_ready_{false};          // Host synced, address known
+    volatile bool nimble_start_pending_{false};  // First advertisement still to be sent
     static BTHome *instance_;  // For NimBLE callbacks
     static void nimble_host_task_(void *param);
     static void nimble_on_sync_();

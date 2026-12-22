@@ -10,6 +10,8 @@
 
 // Platform-specific includes
 #ifdef USE_ESP32
+  #include <esp_attr.h>
+  #include <soc/soc_caps.h>
   #ifdef USE_BTHOME_NIMBLE
     #include "nimble/nimble_port.h"
     #include "nimble/nimble_port_freertos.h"
@@ -40,6 +42,22 @@ namespace bthome {
 
 static const char *const TAG = "bthome";
 
+#ifdef USE_ESP32
+// The encryption counter and packet ID must survive deep sleep: reusing a counter value with the
+// same key reuses the AES-CCM nonce, and receivers can only reject replayed packets while the
+// counter keeps rising. RTC memory keeps them across deep sleep. After any other reset it is
+// re-initialised, and the counter continues from the value reserved in flash.
+static const uint32_t RTC_MAGIC = 0xB7403E01;
+#if SOC_RTC_MEM_SUPPORTED
+RTC_DATA_ATTR static uint32_t rtc_magic = 0;
+RTC_DATA_ATTR static uint32_t rtc_counter = 0;
+RTC_DATA_ATTR static uint32_t rtc_reserved = 0;
+RTC_DATA_ATTR static uint8_t rtc_packet_id = 0;
+#endif
+static const uint32_t COUNTER_RESERVE_BLOCK = 1024;  // One flash write per this many packets
+static const uint32_t COUNTER_RESERVE_MARGIN = 32;
+#endif
+
 #if defined(USE_ESP32) && defined(USE_BTHOME_NIMBLE)
 // Static instance for NimBLE callbacks
 BTHome *BTHome::instance_ = nullptr;
@@ -62,7 +80,7 @@ void BTHome::dump_config() {
 #endif
                 this->min_interval_, this->max_interval_,
 #ifdef USE_ESP32
-                (this->tx_power_esp32_ * 3) - 12,
+                this->tx_power_dbm_,
 #else
                 this->tx_power_nrf52_,
 #endif
@@ -97,6 +115,8 @@ void BTHome::setup() {
   ESP_LOGD(TAG, "Setting up BTHome...");
 
 #ifdef USE_ESP32
+  this->restore_counters_();
+
   #ifdef USE_BTHOME_NIMBLE
   // NimBLE stack initialization
   instance_ = this;
@@ -153,6 +173,7 @@ void BTHome::setup() {
       this->build_advertisement_data_();
       this->build_scan_response_data_();
       this->start_advertising_();
+      this->reserve_counters_();
     }
   });
   #endif
@@ -233,6 +254,31 @@ void BTHome::loop() {
   uint32_t now = esp_timer_get_time() / 1000;
   #endif
 
+#if defined(USE_ESP32) && defined(USE_BTHOME_NIMBLE)
+  // Nothing can be sent before the NimBLE host has synced. Requests made earlier stay pending.
+  if (!this->nimble_ready_)
+    return;
+
+  if (this->nimble_start_pending_) {
+    this->nimble_start_pending_ = false;
+    esp_err_t err = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, this->tx_power_esp32_);
+    if (err != ESP_OK) {
+      ESP_LOGW(TAG, "esp_ble_tx_power_set failed: %s", esp_err_to_name(err));
+    }
+    this->build_scan_response_data_();
+    if (!this->immediate_advertising_pending_) {
+      this->send_new_data_(now);
+      return;
+    }
+  }
+#endif
+
+  // Immediate requests come first: they must not wait for the retransmissions of older data.
+  if (this->immediate_advertising_pending_) {
+    this->send_new_data_(now);
+    return;
+  }
+
   // Handle retransmissions
   if (this->retransmit_remaining_ > 0 && this->advertising_) {
     if (now - this->last_retransmit_time_ >= this->retransmit_interval_) {
@@ -243,56 +289,87 @@ void BTHome::loop() {
       // Stop and restart advertising to force a new broadcast
       this->stop_advertising_();
       this->start_advertising_();
-
-#ifdef USE_ESP32
-      // Keep loop enabled while retransmissions pending
-      if (this->retransmit_remaining_ == 0) {
-        this->disable_loop();
-      }
-#endif
-    }
-    return;
-  }
-
-  // Handle immediate advertising requests
-  if (this->immediate_advertising_pending_) {
-    this->immediate_advertising_pending_ = false;
-    this->stop_advertising_();
-    this->build_advertisement_data_();
-    this->start_advertising_();
-
-    // Start retransmission cycle if configured
-    if (this->retransmit_count_ > 0) {
-      this->retransmit_remaining_ = this->retransmit_count_;
-      this->last_retransmit_time_ = now;
-      // Keep loop enabled for retransmissions
-    } else {
-#ifdef USE_ESP32
-      this->disable_loop();
-#endif
     }
     return;
   }
 
   // Handle regular data changes
   if (this->data_changed_ && this->advertising_) {
-    this->data_changed_ = false;
-    this->stop_advertising_();
-    this->build_advertisement_data_();
-    this->start_advertising_();
+    this->send_new_data_(now);
+    return;
+  }
 
-    // Start retransmission cycle if configured
-    if (this->retransmit_count_ > 0) {
-      this->retransmit_remaining_ = this->retransmit_count_;
-      this->last_retransmit_time_ = now;
-      // Keep loop enabled for retransmissions
-    } else {
 #ifdef USE_ESP32
-      this->disable_loop();
+  // Nothing left to do until a sensor changes
+  this->disable_loop();
 #endif
+}
+
+void BTHome::send_new_data_(uint32_t now) {
+  bool immediate = this->immediate_advertising_pending_;
+
+  this->stop_advertising_();
+  this->build_advertisement_data_();
+  this->immediate_advertising_pending_ = false;
+  this->start_advertising_();
+
+  // An immediate packet carries the other measurements too when they fit. Only send another
+  // packet if something was left out.
+  if (!immediate || this->all_measurements_sent_) {
+    this->data_changed_ = false;
+  }
+
+  this->retransmit_remaining_ = this->retransmit_count_;
+  this->last_retransmit_time_ = now;
+
+#ifdef USE_ESP32
+  // After advertising has started, so a flash write never delays the packet
+  this->reserve_counters_();
+#endif
+}
+
+#ifdef USE_ESP32
+void BTHome::restore_counters_() {
+  if (this->encryption_enabled_) {
+    this->counter_pref_ = global_preferences->make_preference<uint32_t>(fnv1_hash("bthome_encryption_counter"), true);
+  }
+#if SOC_RTC_MEM_SUPPORTED
+  if (rtc_magic == RTC_MAGIC) {
+    // Woke from deep sleep
+    this->counter_ = rtc_counter;
+    this->counter_reserved_ = rtc_reserved;
+    this->packet_id_ = rtc_packet_id;
+    return;
+  }
+#endif
+  if (this->encryption_enabled_) {
+    uint32_t reserved = 0;
+    if (this->counter_pref_.load(&reserved)) {
+      this->counter_ = reserved;
+      this->counter_reserved_ = reserved;
     }
+    this->reserve_counters_();
+    ESP_LOGD(TAG, "Encryption counter starts at %u", (unsigned) this->counter_);
   }
 }
+
+void BTHome::reserve_counters_() {
+  if (this->encryption_enabled_ && this->counter_ + COUNTER_RESERVE_MARGIN >= this->counter_reserved_) {
+    uint32_t reserved = this->counter_ + COUNTER_RESERVE_BLOCK;
+    if (this->counter_pref_.save(&reserved) && global_preferences->sync()) {
+      this->counter_reserved_ = reserved;
+    } else {
+      ESP_LOGW(TAG, "Could not store the encryption counter");
+    }
+  }
+#if SOC_RTC_MEM_SUPPORTED
+  rtc_counter = this->counter_;
+  rtc_reserved = this->counter_reserved_;
+  rtc_packet_id = this->packet_id_;
+  rtc_magic = RTC_MAGIC;
+#endif
+}
+#endif
 
 void BTHome::set_encryption_key(const std::array<uint8_t, 16> &key) {
   this->encryption_enabled_ = true;
@@ -372,28 +449,11 @@ void BTHome::build_advertisement_data_() {
   this->adv_data_[pos++] = 0x00;  // Object ID: packet_id
   this->adv_data_[pos++] = this->packet_id_;
 
-  // Handle immediate advertising - single sensor only
-  if (this->immediate_advertising_pending_) {
-#ifdef USE_BINARY_SENSOR
-    if (this->immediate_adv_is_binary_) {
-      auto &measurement = this->binary_measurements_[this->immediate_adv_measurement_index_];
-      if (measurement.sensor->has_state()) {
-        pos += this->encode_binary_measurement_(this->adv_data_ + pos, max_payload_size - pos,
-                                                 measurement.object_id, measurement.sensor->state);
-      }
-    }
-#endif
-#ifdef USE_SENSOR
-    if (!this->immediate_adv_is_binary_) {
-      auto &measurement = this->measurements_[this->immediate_adv_measurement_index_];
-      if (measurement.sensor->has_state() && !std::isnan(measurement.sensor->state)) {
-        pos += this->encode_measurement_(this->adv_data_ + pos, max_payload_size - pos, measurement);
-      }
-    }
-#endif
-  } else {
+  this->all_measurements_sent_ = true;
+
+  {
 #if defined(USE_SENSOR) || defined(USE_BINARY_SENSOR)
-    // Normal path. Two independent concerns are handled in order:
+    // Two independent concerns are handled in order:
     //   1. Selection (rotation): decide *which* measurements go in this packet. When all
     //      measurements don't fit in a single 31-byte advertisement they are split across
     //      successive packets; a single cursor spanning sensors and binary sensors combined keeps
@@ -433,12 +493,23 @@ void BTHome::build_advertisement_data_() {
       size_t probe_pos = pos;
       size_t start_idx = this->current_index_ % n;
 
+      // The measurement that asked for an immediate packet must be in it, so start there.
+      if (this->immediate_advertising_pending_) {
+        start_idx = this->immediate_adv_measurement_index_;
+#ifdef USE_SENSOR
+        if (this->immediate_adv_is_binary_)
+          start_idx += this->measurements_.size();
+#endif
+      }
+
       for (size_t i = 0; i < n; i++) {
         size_t idx = (start_idx + i) % n;
         if (!entries[idx].valid)
           continue;
-        if (probe_pos + entries[idx].size > max_payload_size)
+        if (probe_pos + entries[idx].size > max_payload_size) {
+          this->all_measurements_sent_ = false;
           break;
+        }
         probe_pos += entries[idx].size;
         selected[selected_count++] = idx;
       }
@@ -777,14 +848,16 @@ void BTHome::nimble_on_sync_() {
     return;
   }
 
-  // Build and start advertising
-  instance_->build_advertisement_data_();
-  instance_->build_scan_response_data_();
-  instance_->start_advertising_();
+  // This runs in the NimBLE host task. Packets are only built in the main loop, so that the
+  // buffer and the encryption counter are never touched from two tasks.
+  instance_->nimble_start_pending_ = true;
+  instance_->nimble_ready_ = true;
+  instance_->enable_loop_soon_any_context();
 }
 
 void BTHome::nimble_on_reset_(int reason) {
   ESP_LOGW(TAG, "NimBLE host reset, reason: %d", reason);
+  instance_->nimble_ready_ = false;  // on_sync is called again after the reset
   instance_->advertising_ = false;
 }
 #endif
